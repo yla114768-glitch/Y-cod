@@ -13,6 +13,8 @@ import android.webkit.WebView;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -27,6 +29,8 @@ public class MainActivity extends Activity {
     EditText code, tokenBox, repoBox, pathBox;
     WebView web;
     SharedPreferences prefs;
+    LinearLayout root, newPage;
+    EditText projName, projPkg, fMain, fXml, fManifest, fGradle;
 
     String sample = "<html><body style='background:#222;color:#fff;text-align:center;font-family:sans-serif'>"
         + "<h2>حط كودك هنا ودوس تشغيل</h2></body></html>";
@@ -199,6 +203,230 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    // ===== صفحة المشروع الجديد =====
+
+    void putFile(String api, String token, String path, String text) throws Exception {
+        String get = http("GET", api + "/contents/" + path, token, null);
+        JSONObject put = new JSONObject();
+        put.put("message", "Add " + path + " from Y-cod");
+        put.put("content", Base64.encodeToString(
+            text.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+        if (get.startsWith("200:")) {
+            put.put("sha", new JSONObject(get.substring(4)).getString("sha"));
+        }
+        String res = http("PUT", api + "/contents/" + path, token, put.toString());
+        if (!res.startsWith("200:") && !res.startsWith("201:")) {
+            throw new Exception("فشل رفع " + path + ": "
+                + res.substring(0, Math.min(150, res.length())));
+        }
+    }
+
+    void buildNewProject() {
+        String token = tokenBox.getText().toString().trim();
+        String name = projName.getText().toString().trim().replace(" ", "-");
+        String pkg = projPkg.getText().toString().trim();
+        if (token.isEmpty()) { toast("حط مفتاح GitHub في الصفحة الرئيسية الأول"); return; }
+        if (name.isEmpty() || pkg.isEmpty()) { toast("اكتب اسم المشروع واسم الحزمة"); return; }
+        String main = fMain.getText().toString().replace("com.example.myapp", pkg);
+        String xml = fXml.getText().toString();
+        String manifest = fManifest.getText().toString().replace("com.example.myapp", pkg);
+        String gradle = fGradle.getText().toString().replace("com.example.myapp", pkg);
+        prefs.edit().putString("token", token).apply();
+        toast("بيعمل المشروع على GitHub...");
+        new Thread(() -> {
+            try {
+                String me = http("GET", "https://api.github.com/user", token, null);
+                if (!me.startsWith("200:")) { toast("المفتاح غلط أو منتهي"); return; }
+                String owner = new JSONObject(me.substring(4)).getString("login");
+                JSONObject create = new JSONObject();
+                create.put("name", name);
+                create.put("private", false);
+                create.put("auto_init", true);
+                String res = http("POST", "https://api.github.com/user/repos", token, create.toString());
+                if (!res.startsWith("201:") && !res.startsWith("422:")) {
+                    toast("معرفش يعمل الريبو: " + res.substring(0, Math.min(150, res.length())));
+                    return;
+                }
+                Thread.sleep(3000);
+                String api = "https://api.github.com/repos/" + owner + "/" + name;
+                String pkgPath = pkg.replace(".", "/");
+
+                putFile(api, token, "settings.gradle",
+                    "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\n"
+                    + "dependencyResolutionManagement { repositories { google(); mavenCentral() } }\n"
+                    + "rootProject.name = \"" + name + "\"\ninclude ':app'\n");
+                putFile(api, token, "build.gradle",
+                    "plugins { id 'com.android.application' version '8.5.2' apply false }\n");
+                putFile(api, token, "app/build.gradle", gradle);
+                putFile(api, token, "app/src/main/AndroidManifest.xml", manifest);
+                putFile(api, token, "app/src/main/java/" + pkgPath + "/MainActivity.java", main);
+                putFile(api, token, "app/src/main/res/layout/activity_main.xml", xml);
+                putFile(api, token, ".github/workflows/build.yml",
+                    "name: Build APK\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\n"
+                    + "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    + "      - uses: actions/checkout@v4\n"
+                    + "      - uses: actions/setup-java@v4\n        with:\n          distribution: temurin\n          java-version: '17'\n"
+                    + "      - uses: gradle/actions/setup-gradle@v3\n        with:\n          gradle-version: '8.7'\n"
+                    + "      - run: gradle assembleDebug\n"
+                    + "      - uses: actions/upload-artifact@v4\n        with:\n          name: app\n          path: app/build/outputs/apk/debug/app-debug.apk\n");
+
+                toast("الملفات اترفعت ✅ GitHub بيبني، استنى شوية");
+                long runId = -1;
+                for (int i = 0; i < 60; i++) {
+                    Thread.sleep(10000);
+                    String runs = http("GET", api + "/actions/runs?per_page=1", token, null);
+                    if (!runs.startsWith("200:")) continue;
+                    JSONArray arr = new JSONObject(runs.substring(4)).getJSONArray("workflow_runs");
+                    if (arr.length() == 0) continue;
+                    JSONObject run = arr.getJSONObject(0);
+                    runId = run.getLong("id");
+                    if (run.getString("status").equals("completed")) {
+                        if (!run.optString("conclusion", "").equals("success")) {
+                            toast("البناء فشل ❌ افتح github.com/" + owner + "/" + name + "/actions");
+                            return;
+                        }
+                        break;
+                    }
+                    if (i == 59) { toast("البناء طول أوي، جرب تاني"); return; }
+                }
+                toast("البناء خلص ✅ بينزل الـ APK");
+                String arts = http("GET", api + "/actions/runs/" + runId + "/artifacts", token, null);
+                JSONArray artifacts = new JSONObject(arts.substring(4)).getJSONArray("artifacts");
+                if (artifacts.length() == 0) { toast("مفيش APK في البناء ده"); return; }
+                String dl = artifacts.getJSONObject(0).getString("archive_download_url");
+                HttpURLConnection con = (HttpURLConnection) new URL(dl).openConnection();
+                con.setRequestProperty("Authorization", "Bearer " + token);
+                con.setInstanceFollowRedirects(true);
+                ZipInputStream zip = new ZipInputStream(con.getInputStream());
+                File apk = null; ZipEntry entry;
+                while ((entry = zip.getNextEntry()) != null) {
+                    if (entry.getName().endsWith(".apk")) {
+                        apk = new File(getExternalFilesDir(null), name + ".apk");
+                        FileOutputStream fos = new FileOutputStream(apk);
+                        byte[] buf = new byte[8192]; int n;
+                        while ((n = zip.read(buf)) > 0) fos.write(buf, 0, n);
+                        fos.close();
+                    }
+                }
+                zip.close();
+                if (apk == null) { toast("الملف المنزل مفيهوش APK"); return; }
+                File finalApk = apk;
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "الـ APK نزل ✅", Toast.LENGTH_LONG).show();
+                    Intent intent = new Intent(Intent.ACTION_VIEW);
+                    intent.setDataAndType(Uri.fromFile(finalApk),
+                        "application/vnd.android.package-archive");
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                });
+            } catch (Exception e) {
+                toast("خطأ: " + e.getMessage());
+            }
+        }).start();
+    }
+
+    EditText fileBox(LinearLayout parent, String label, String text) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(17);
+        parent.addView(t);
+        EditText e = new EditText(this);
+        e.setText(text);
+        e.setGravity(android.view.Gravity.TOP | android.view.Gravity.LEFT);
+        e.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        e.setMinLines(8);
+        parent.addView(e);
+        return e;
+    }
+
+    void makeNewPage() {
+        newPage = new LinearLayout(this);
+        newPage.setOrientation(LinearLayout.VERTICAL);
+        newPage.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        newPage.setVisibility(View.GONE);
+
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        inner.setPadding(24, 24, 24, 24);
+
+        TextView title = new TextView(this);
+        title.setText("مشروع أندرويد جديد 📱");
+        title.setTextSize(22);
+        inner.addView(title);
+
+        projName = smallBox("اسم المشروع (بالإنجليزي)", "MyApp");
+        projPkg = smallBox("اسم الحزمة", "com.example.myapp");
+        inner.addView(projName);
+        inner.addView(projPkg);
+
+        fMain = fileBox(inner, "MainActivity.java",
+            "package com.example.myapp;\n\n"
+            + "import android.app.Activity;\nimport android.os.Bundle;\n"
+            + "import android.widget.Button;\nimport android.widget.Toast;\n\n"
+            + "public class MainActivity extends Activity {\n"
+            + "    @Override protected void onCreate(Bundle b) {\n"
+            + "        super.onCreate(b);\n"
+            + "        setContentView(R.layout.activity_main);\n"
+            + "        Button btn = findViewById(R.id.btn);\n"
+            + "        btn.setOnClickListener(v ->\n"
+            + "            Toast.makeText(this, \"أهلا بيك\", Toast.LENGTH_SHORT).show());\n"
+            + "    }\n}\n");
+
+        fXml = fileBox(inner, "activity_main.xml",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            + "<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
+            + "    android:layout_width=\"match_parent\"\n"
+            + "    android:layout_height=\"match_parent\"\n"
+            + "    android:orientation=\"vertical\"\n"
+            + "    android:gravity=\"center\"\n"
+            + "    android:padding=\"24dp\">\n\n"
+            + "    <TextView\n        android:layout_width=\"wrap_content\"\n"
+            + "        android:layout_height=\"wrap_content\"\n"
+            + "        android:text=\"تطبيقي الجديد\"\n        android:textSize=\"26sp\" />\n\n"
+            + "    <Button\n        android:id=\"@+id/btn\"\n"
+            + "        android:layout_width=\"wrap_content\"\n"
+            + "        android:layout_height=\"wrap_content\"\n"
+            + "        android:text=\"دوس هنا\" />\n</LinearLayout>\n");
+
+        fManifest = fileBox(inner, "AndroidManifest.xml",
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            + "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
+            + "    <uses-permission android:name=\"android.permission.INTERNET\" />\n"
+            + "    <application android:label=\"MyApp\" android:theme=\"@android:style/Theme.Material.Light\">\n"
+            + "        <activity android:name=\".MainActivity\" android:exported=\"true\">\n"
+            + "            <intent-filter>\n"
+            + "                <action android:name=\"android.intent.action.MAIN\" />\n"
+            + "                <category android:name=\"android.intent.category.LAUNCHER\" />\n"
+            + "            </intent-filter>\n        </activity>\n"
+            + "    </application>\n</manifest>\n");
+
+        fGradle = fileBox(inner, "build.gradle (بتاع التطبيق)",
+            "plugins { id 'com.android.application' }\n\n"
+            + "android {\n    namespace 'com.example.myapp'\n    compileSdk 34\n"
+            + "    defaultConfig {\n        applicationId 'com.example.myapp'\n"
+            + "        minSdk 24\n        targetSdk 34\n        versionCode 1\n"
+            + "        versionName '1.0'\n    }\n"
+            + "    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n"
+            + "        targetCompatibility JavaVersion.VERSION_17\n    }\n}\n");
+
+        Button buildNew = new Button(this);
+        buildNew.setText("ابني المشروع ونزل APK 🚀");
+        buildNew.setOnClickListener(v -> buildNewProject());
+        inner.addView(buildNew);
+
+        Button close = new Button(this);
+        close.setText("رجوع للصفحة الرئيسية");
+        close.setOnClickListener(v -> {
+            newPage.setVisibility(View.GONE);
+            root.setVisibility(View.VISIBLE);
+        });
+        inner.addView(close);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(inner);
+        newPage.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+    }
+
     EditText smallBox(String hint, String value) {
         EditText e = new EditText(this);
         e.setHint(hint);
@@ -213,7 +441,7 @@ public class MainActivity extends Activity {
         StrictMode.setVmPolicy(new StrictMode.VmPolicy.Builder().build());
         prefs = getSharedPreferences("ycod", MODE_PRIVATE);
 
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
 
@@ -229,8 +457,10 @@ public class MainActivity extends Activity {
         Button save = new Button(this); save.setText("حفظ ملف");
         Button back = new Button(this); back.setText("رجوع");
         Button build = new Button(this); build.setText("ابني ونزل APK 🚀");
+        Button newProj = new Button(this); newProj.setText("مشروع جديد ➕");
         bar.addView(run); bar.addView(save); bar.addView(back); bar.addView(build);
         root.addView(bar);
+        root.addView(newProj);
 
         code = new EditText(this);
         code.setText(sample);
@@ -245,7 +475,17 @@ public class MainActivity extends Activity {
         web.setVisibility(View.GONE);
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        setContentView(root);
+        makeNewPage();
+        LinearLayout all = new LinearLayout(this);
+        all.setOrientation(LinearLayout.VERTICAL);
+        all.addView(root, new LinearLayout.LayoutParams(-1, -1));
+        all.addView(newPage, new LinearLayout.LayoutParams(-1, -1));
+        setContentView(all);
+
+        newProj.setOnClickListener(v -> {
+            root.setVisibility(View.GONE);
+            newPage.setVisibility(View.VISIBLE);
+        });
 
         run.setOnClickListener(v -> {
             String text = code.getText().toString();
